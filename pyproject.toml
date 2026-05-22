@@ -12,6 +12,7 @@ dependencies = [
     "types-lxml>=2026.2.16", # XML型
     "python-pptx>=1.0.2", # PPTX処理
     "python-docx>=1.2.0", # DOCX処理
+    "pypdfium2>=5.7.1", # PDF処理 (軽量)
     "ollama>=0.6.2", # Ollama(VLM用)
     "torch>=2.11.0", # 多次元配列の処理
     "torchvision>=0.26.0", # 画像データの処理
