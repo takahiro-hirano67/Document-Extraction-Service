@@ -49,7 +49,7 @@ src/
   api/
     cleaners/
       patent_cleaner.py
-      text_cleaner.py
+      pdf_text_cleaner.py
     extractors/
       docx_extractor.py
       image_extractor.py
@@ -80,103 +80,156 @@ README.md
 This section contains the contents of the repository's files.
 
 <file path="src/api/cleaners/patent_cleaner.py">
-# src/api/utils/patent_cleaner.py
+# src/api/cleaners/patent_cleaner.py
 
 """特許公報テキストの整形モジュール"""
 
 import re
 
+from ..schemas.extract_schema import PDF_MODE
 
-def clean_patent_text(text: str) -> str:
-    """PDFから抽出された特許公報テキストを、LLMやフロントエンドが解釈しやすい形に整形する
+
+def clean_patent_text(text: str, pdf_mode: PDF_MODE) -> str:
+    """抽出されたPDFの特許公報テキストを、LLMやフロントエンドが解釈しやすい形に整形する
 
     Args:
         text (str): 特許公報テキスト
+        pdf_mode (PDF_MODE): PDF抽出モード
 
     Returns:
-        str: 整形されたMarkdownテキスト
+        str: 整形されたテキスト
 
     """
-    text = _patent_initial_layout_cleaner(text)
-    text = _patent_hedding_line_cleaner(text)
-    text = _patent_hedding_line_adjaster(text)
+    if pdf_mode == "docling":
+        text = _patent_hedding_line_cleaner(text)  # 行頭文字調整
+    text = _patent_initial_layout_cleaner(text)  # 特許公報PDF特有のレイアウト整形
+    text = _patent_second_layout_cleaner(text)  # PDF抽出特有のレイアウト整形
+    text = _patent_hedding_line_adjaster(text)  # 【見出し】を起点とした改行調整
     return text
 
 
 def _patent_initial_layout_cleaner(text: str) -> str:
+    """特許公報PDF特有のレイアウトを除去する"""
     # --- 特許公報PDF特有のレイアウトを除去 ---
-    header_line_pattern = r"JP[\s\xa0]+\d+[\s\xa0]+[A-Z]\d*[\s\xa0]+\d{4}\.\d{1,2}\.\d{1,2}"
-    text = re.sub(r"̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶", "", text)  # 区切り線を除去
     text = re.sub(r"フロントページの続き.*", "", text, flags=re.DOTALL)  # 該当テキスト以降を全て除去
-    text = re.sub(header_line_pattern, "", text)  # ヘッダーの文書番号を除去
-    text = re.sub(r"\(\d+\)", "", text)  # (50)のような表記を除去
+    # 文書ヘッダー除去パターン定義
+    header_line_pattern = r"JP[\s\xa0]+\d+[\s\xa0]+[A-Z]\d*[\s\xa0]+\d{4}\.\d{1,2}\.\d{1,2}"
+    header_hyphen_pattern = r"JP[\s\xa0]+\d+-\d+[\s\xa0]+[A-Z]\d*[\s\xa0]+\d{4}\.\d{1,2}\.\d{1,2}"
+    # 1. 行頭から始まる「数字 + (カッコ数字) + JP」のヘッダー行を除去
+    text = re.sub(r"(?m)^\d+(?:\(\d+\))?[\s\xa0]+JP.*$", "", text)
+    # 2. 既存の行番号やカッコの除去
     text = re.sub(r"(?m)^\d+\s*$", "", text, flags=re.MULTILINE)  # 行番号除去 例)10\n20\n30\n40\n50
+    text = re.sub(r"\(\d+\)", "", text)  # (50)のような表記を除去
+    # 3. 残った通常のヘッダー（行の途中にあるものなど）を綺麗に除去
+    text = re.sub(header_line_pattern, "", text)  # ヘッダーの文書番号を除去
+    text = re.sub(header_hyphen_pattern, "", text)  # ヘッダーの文書番号を除去
     # --- Doclingによる抽出特有のテキストを除去 ---
+    text = re.sub(r"̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶̶", "", text)  # 区切り線を除去
     text = re.sub(r"```", "", text)  # コードブロックを除去
     text = re.sub(r"<!-- image -->", "", text)  # 画像の位置表示を除去
-    # --- 改行調整 ---
-    text = re.sub(r"。", "。\n", text)  # `。`の後に改行を挿入
+    # --- Pypdfium2による抽出固有のテキストを除去 ---
+    text = re.sub(r"—{10,}.*", "", text)  # 区切り線を除去
+    return text
+
+
+def _patent_second_layout_cleaner(text: str) -> str:
+    r"""PDF抽出特有の文字列の配置を調整する
+
+    正規表現パターンメモ:
+        [^\x00-\x7f]  -> 「非ASCII文字（全角文字など）」
+
+    """
+    # --- 1. 事前整形 ---
+    # 1-1. 行頭の半角スペース（1つ以上連続）を削除
+    text = re.sub(r"(?m)^ +", "", text)
+    # --- 2. 英単語に対する処理 ---
+    # 2-1. 単語の「途中」での改行は、完全に結合する (Sy`\n`stem -> System) -> ※次が小文字 [a-z] で始まっている場合
+    text = re.sub(r"([a-zA-Z]) *\n *([a-z])", r"\1\2", text)
+    # 2-2. 単語間の「境界（スペース）」での改行は、半角スペースを挟んで結合する (Real`\n`Time -> Real Time) -> ※次が大文字 [A-Z] で始まっている場合
+    text = re.sub(r"([a-zA-Z]) *\n *([A-Z])", r"\1 \2", text)
+    # --- 3. 文字間の不自然なスペースに対する処理 ---
+    # 3-1. 全角 — 全角 に挟まれたスペースを除去
+    text = re.sub(r"(?<=[^\x00-\x7F]) +(?=[^\x00-\x7F])", "", text)
+    # 3-2. 半角 — 全角 に挟まれたスペースを除去
+    text = re.sub(r"(?<=[\x00-\x7F]) +(?=[^\x00-\x7F])", "", text)
+    # 3-3. 全角 — 半角 に挟まれたスペースを除去
+    text = re.sub(r"(?<=[^\x00-\x7F]) +(?=[\x00-\x7F])", "", text)
+    # 3-4. 半角大文字 — 半角大文字 に挟まれたスペースを除去
+    text = re.sub(r"(?<=[A-Z]) +(?=[A-Z])", "", text)
+    # --- 4. 改行調整 ---
+    # 4-1. 句読点「、。」以外での改行を結合
+    text = re.sub(r"([^、。\n]) *\n", r"\1", text)
+    # 4-2. 「。」の直後が、半角または全角の閉じカッコではない場合のみ改行を挿入
+    text = re.sub(r"。(?![)）])", "。\n", text)
+    # 4-3. 改行（\n）が2つ以上連続している箇所を1つの改行に置換する
+    text = re.sub(r"\n{2,}", "\n", text)
+    return text
+
+
+def _patent_hedding_line_adjaster(text: str) -> str:
+    """【見出し】に対して改行を加えて調整する"""
+    text = re.sub(r"【", "\n\n【", text)  # 【見出し】の前に改行を挿入
+    text = re.sub(r"】", "】\n\n", text, flags=re.MULTILINE)  # 【見出し】の後に改行を挿入
+    text = re.sub(r"\n{3,}", "\n\n", text)  # 3つ以上の空行を2つにまとめる (改行数の調整)
     return text
 
 
 def _patent_hedding_line_cleaner(text: str) -> str:
+    """Doclingの抽出時に付与された不要な行頭文字を除去"""
     cleaned_lines = []
-
     for line in text.splitlines():
+        # 行のどこかに見出し括弧がある場合
         if "【" in line and "】" in line:
-            # 行頭の # や - とそれに続くスペースを削除
-            line = line.lstrip(" #-")
+            line = line.lstrip(" \t#-")
         cleaned_lines.append(line)
-
     return "\n".join(cleaned_lines)
-
-
-def _patent_hedding_line_adjaster(text: str) -> str:
-    text = re.sub(r"(?m)^【", "\n\n【", text)  # 【見出し】の前に改行を挿入
-    text = re.sub(r"】$", "】\n\n", text, flags=re.MULTILINE)  # 【見出し】の後に改行を挿入
-    text = re.sub(r"\n{3,}", "\n\n", text)  # 3つ以上の空行を2つにまとめる (改行数の調整)
-    return text
 </file>
 
-<file path="src/api/cleaners/text_cleaner.py">
-# src/api/utils/text_cleaner.py
+<file path="src/api/cleaners/pdf_text_cleaner.py">
+# src/api/cleaners/pdf_text_cleaner.py
 
-"""テキスト整形モジュール"""
+"""PDFテキスト整形モジュール"""
 
 import re
 import unicodedata
 
+from ..schemas.extract_schema import PDF_MODE
 from .patent_cleaner import clean_patent_text
 
 PATENT_PATTERN = r"【[^】]*請求項\d*[^】]*】"
 
 
-def normalize_text(text: str) -> str:
-    """テキストを正規化する"""
-    text = unicodedata.normalize("NFKC", text)
-    return text
-
-
-def clean_docling_markdown(text: str) -> str:
-    """抽出されたMarkdownテキストを、LLMやフロントエンドが解釈しやすい形に整形する
+def clean_pdf_text(text: str, pdf_mode: PDF_MODE) -> tuple[str, bool]:
+    """抽出されたテキストを、LLMやフロントエンドが解釈しやすい形に整形する
 
     Args:
-        text (str): Doclingから出力された生のMarkdownテキスト
+        text (str): 抽出された生のテキスト
+        pdf_mode (PDF_MODE): PDF抽出モード
 
     Returns:
-        str: 整形されたMarkdownテキスト
+        tuple[str, bool]: 整形されたテキスト, 特許公報判定フラグ
 
     """
-    # テキストの正規化
-    text = normalize_text(text)
-    # 日本語間スペース除去 (ASCII以外＝日本語ほぼ全て)
-    text = re.sub(r"(?<=[^\x00-\x7F]) (?=[^\x00-\x7F])", "", text)
+    # テキストの正規化 (文書の種類に関わらず共通)
+    text = _normalize_pdf_text(text)
+    # 特許公報かどうかの判定
+    is_patent = False
     if re.search(PATENT_PATTERN, text):
-        """特許公報だった場合の整形処理"""
-        text = clean_patent_text(text)
+        # 特許公報だった場合の整形処理
+        is_patent = True
+        text = clean_patent_text(text=text, pdf_mode=pdf_mode)
     # 3つ以上の空行を2つにまとめる - 改行数の調整
     text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+    return text.strip(), is_patent
+
+
+def _normalize_pdf_text(text: str) -> str:
+    """抽出されたテキストを正規化する"""
+    # 1. 文字列正規化
+    text = unicodedata.normalize("NFKC", text)
+    # 2. すべての改行コードを「\n」に統一する
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
 </file>
 
 <file path="src/api/extractors/docx_extractor.py">
@@ -578,31 +631,37 @@ def extract_from_image(file_content: bytes) -> str | None:
 </file>
 
 <file path="src/api/extractors/pdf_extractor.py">
-# src/api/extractors/pdf_extractor_docling.py
+# src/api/extractors/pdf_extractor.py
 
-"""PDFファイル(.pdf)からDoclingでテキストを抽出するモジュール
+"""PDFファイル(.pdf)からテキストを抽出するモジュール
 
-Doclingを利用してPDFファイルからテキスト（Markdown）を抽出します。
+実行モードに応じてDoclingかPypdfium2を利用します。
+
 インメモリでのストリーム処理を行います。
 """
 
 import io
 
+import pypdfium2 as pdfium
 from docling_core.types.io import DocumentStream
 
 from src.core.model_state import model_state
 
-from ..cleaners.text_cleaner import clean_docling_markdown
+from ..cleaners.pdf_text_cleaner import clean_pdf_text
+
+# ==========================================
+# Docling モード
+# ==========================================
 
 
-def extract_from_pdf_with_docling(file_stream: io.BytesIO) -> str:
+def extract_from_pdf_with_docling(file_stream: io.BytesIO) -> tuple[str, bool]:
     """アップロードされたファイルからDoclingを用いてMarkdownを抽出する
 
     Args:
         file_stream(io.BytesIO): PDF ファイルの BytesIO ストリーム
 
     Returns:
-        str: 抽出・構造化されたMarkdownテキスト
+        tuple[str, bool]: 抽出・構造化されたMarkdownテキスト, 特許公報判定フラグ
 
     Raises:
         RuntimeError: Doclingのコンバーターが初期化されていない場合
@@ -621,9 +680,64 @@ def extract_from_pdf_with_docling(file_stream: io.BytesIO) -> str:
     markdown_text = conversion_result.document.export_to_markdown()
 
     # --- 4. Markdown出力の整形 ---
-    markdown_text = clean_docling_markdown(markdown_text)
+    markdown_text, is_patent = clean_pdf_text(markdown_text, pdf_mode="docling")
 
-    return markdown_text.strip()
+    return markdown_text.strip(), is_patent
+
+
+# ==========================================
+# Standard モード
+# ==========================================
+
+
+def extract_from_pdf_standard(file_stream: io.BytesIO) -> tuple[str, bool]:
+    """アップロードされたファイルからDoclingを用いてMarkdownを抽出する
+
+    Args:
+        file_stream(io.BytesIO): PDF ファイルの BytesIO ストリーム
+
+    Returns:
+        tuple[str, bool]: 抽出されたテキスト, 特許公報判定フラグ
+
+    """
+    # --- 1. 抽出処理 ---
+    extracted_text = _execute_extract_text(file_stream)
+    # --- 2. テキストの整形 ---
+    text, is_patent = clean_pdf_text(extracted_text, pdf_mode="standard")
+    return text, is_patent
+
+
+def _execute_extract_text(file_stream: io.BytesIO) -> str:
+    """BytesIO の PDF ストリームからテキストを抽出する内部関数"""
+    # ストリーム位置を先頭へ
+    file_stream.seek(0)
+
+    # バイト列として読み込み
+    pdf_bytes = file_stream.read()
+
+    # PDF読み込み
+    pdf = pdfium.PdfDocument(pdf_bytes)
+
+    all_text = []
+
+    for page_index in range(len(pdf)):
+        page = pdf[page_index]
+
+        # テキストページ取得
+        textpage = page.get_textpage()
+
+        # テキスト抽出
+        text = textpage.get_text_range()
+
+        all_text.append(text)
+
+        # リソース解放
+        textpage.close()
+        page.close()
+
+    pdf.close()
+
+    return "".join(all_text)
 </file>
 
 <file path="src/api/extractors/pptx_extractor.py">
@@ -1157,20 +1271,12 @@ def extract_from_xlsx(file_stream: io.BytesIO) -> str:
 アップロードされたファイルからの抽出結果を定義します。
 """
 
-from dataclasses import dataclass
+from typing import Literal
 
-from fastapi import File, UploadFile
 from pydantic import BaseModel, Field
 
-# ==========================================
-# リクエストの型
-# ==========================================
-
-@dataclass
-class ExtractTextRequest:
-    """テキスト抽出APIのリクエストパラメータ"""
-
-    file: UploadFile = File(..., description="抽出対象のファイル (PDF, DOCX, XLSX)")
+# 定数
+type PDF_MODE = Literal["standard", "docling"]
 
 
 # ==========================================
@@ -1184,6 +1290,7 @@ class ExtractTextResponse(BaseModel):
     status: str = Field("success", description="ステータス", examples=["success"])
     filename: str = Field(..., description="アップロードされたファイル名", examples=["document.pdf"])
     file_type: str = Field(..., description="判定されたファイル形式", examples=["pdf"])
+    is_patent: bool = Field(default=False, description="特許公報PDFとして判定されたか")
     extracted_text: str = Field(..., description="抽出されたテキスト全文")
 </file>
 
@@ -1195,7 +1302,6 @@ class ExtractTextResponse(BaseModel):
 PDF, DOCX, XLSXファイルからメモリ上でテキストを抽出するロジックを提供します。
 """
 
-
 import io
 
 from fastapi import UploadFile
@@ -1203,21 +1309,25 @@ from fastapi import UploadFile
 # ファイル形式別テキスト抽出処理モジュール
 from ..extractors.docx_extractor import extract_from_docx
 from ..extractors.image_extractor import extract_from_image
-from ..extractors.pdf_extractor import extract_from_pdf_with_docling
+from ..extractors.pdf_extractor import extract_from_pdf_standard, extract_from_pdf_with_docling
 from ..extractors.pptx_extractor import extract_from_pptx
 from ..extractors.text_extractor import extract_from_text
 from ..extractors.xlsx_extractor import extract_from_xlsx
 
+# 定数型
+from ..schemas.extract_schema import PDF_MODE
 
-def extract_text_from_file(file: UploadFile, extension: str) -> str:
+
+def extract_text_from_file(file: UploadFile, extension: str, pdf_mode: PDF_MODE) -> tuple[str, bool]:
     """アップロードされたファイルからテキストを抽出する
 
     Args:
         file (UploadFile): FastAPIから受け取ったアップロードファイルオブジェクト
         extension (str): 小文字化された拡張子 (例: '.pdf')
+        pdf_mode (PDF_MODE): PDF抽出モード
 
     Returns:
-        str: 抽出されたテキスト
+        tuple[str, bool]: 抽出されたテキスト, 特許公報判定フラグ
 
     """
     if not file.filename:
@@ -1228,7 +1338,9 @@ def extract_text_from_file(file: UploadFile, extension: str) -> str:
     content = file.file.read()
     file_stream = io.BytesIO(content)
 
+    # 結果格納変数
     extracted_text = ""
+    is_patent = False
 
     # --- 各ファイル形式の処理 ---
     if extension == ".docx":
@@ -1237,8 +1349,10 @@ def extract_text_from_file(file: UploadFile, extension: str) -> str:
         extracted_text = extract_from_xlsx(file_stream)
     elif extension == ".pptx":
         extracted_text = extract_from_pptx(file_stream)
-    elif extension == ".pdf":
-        extracted_text = extract_from_pdf_with_docling(file_stream)
+    elif extension == ".pdf" and pdf_mode == "docling":
+        extracted_text, is_patent = extract_from_pdf_with_docling(file_stream)  # 内部で特許公報かどうか判定する
+    elif extension == ".pdf" and pdf_mode == "standard":
+        extracted_text, is_patent = extract_from_pdf_standard(file_stream)  # 内部で特許公報かどうか判定する
     elif extension in {".txt", ".md"}:
         extracted_text = extract_from_text(content)
     elif extension in {".png", ".jpg", ".jpeg"}:
@@ -1248,7 +1362,7 @@ def extract_text_from_file(file: UploadFile, extension: str) -> str:
     if extracted_text is None:
         raise ValueError(f"抽出されたデータが存在しません: {file.filename}")
 
-    return extracted_text.strip()
+    return extracted_text.strip(), is_patent
 </file>
 
 <file path="src/api/utils/security.py">
@@ -1345,13 +1459,14 @@ async def validate_file_security(file_obj: UploadFile, extension: str) -> None:
 """
 
 from pathlib import Path
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 
 from src.core.config import settings
 
 # スキーマ
-from .schemas.extract_schema import ExtractTextRequest, ExtractTextResponse
+from .schemas.extract_schema import ExtractTextResponse
 
 # サービスロジック
 from .services import extract_service
@@ -1383,7 +1498,10 @@ ALLOWED_MIME_TYPES = {
     summary="ファイルからテキストを抽出するAPI",
 )
 async def extract_text(
-    request: ExtractTextRequest = Depends(),
+    file: Annotated[UploadFile, File(..., description="アップロードファイル")],
+    pdf_mode: Annotated[
+        Literal["standard", "docling"], Form(description="PDF抽出モード: standard(標準) または docling(高精度)")
+    ] = "standard",
 ) -> ExtractTextResponse:
     """## アップロードされたドキュメント・画像からテキストを抽出します。
 
@@ -1395,13 +1513,15 @@ async def extract_text(
         - Excel: 全シートのセルデータ（数式ではなく計算後の値）
         - PowerPoint: 全スライドのテキスト、グループ化図形内テキスト、表、スライドノート
         - 画像: VLM(視覚言語モデル)を用いて、写真やスキャンデータから視覚的にテキストを抽出
+    - **文書判定**:
+        - 特許公報PDFだった場合、is_patentがTrueになります。
 
     ### 注意点・限界
     - Excel: Markdown形式の表出力には対応していません。多様な形式に対応するため、CSVライクなカンマ区切りを採用しています。
     - PDF: スキャンされた画像形式のPDF（文字が画像になっているもの）からの抽出には、現時点では対応していません。
     - 画像: ローカルAIモデル(Ollama)を使用するため、処理に数秒〜十数秒程度かかる場合があります。
     """
-    file_object = request.file
+    file_object = file
     # --- 想定内の例外処理 (想定外はグローバル例外ハンドラに投げる) ---
     # 1. ファイル名の存在チェック
     if not file_object.filename:
@@ -1435,13 +1555,14 @@ async def extract_text(
     await validate_file_security(file_object, extension)
 
     # --- テキスト抽出処理実行 ---
-    text = extract_service.extract_text_from_file(file_object, extension)
+    text, is_patent = extract_service.extract_text_from_file(file_object, extension, pdf_mode=pdf_mode)
 
     # --- レスポンス構築 ---
     response_json = ExtractTextResponse(
         status="success",
         filename=file_object.filename,
         file_type=extension.replace(".", ""),  # ".pdf" -> "pdf"
+        is_patent=is_patent,  # 特許公報として判定されたか
         extracted_text=text,
     )
 
@@ -1843,6 +1964,7 @@ dependencies = [
     "types-lxml>=2026.2.16", # XML型
     "python-pptx>=1.0.2", # PPTX処理
     "python-docx>=1.2.0", # DOCX処理
+    "pypdfium2>=5.7.1", # PDF処理 (軽量)
     "ollama>=0.6.2", # Ollama(VLM用)
     "torch>=2.11.0", # 多次元配列の処理
     "torchvision>=0.26.0", # 画像データの処理
@@ -1916,69 +2038,139 @@ indent-style = "space"
 <file path="README.md">
 # Document-Extraction-Service
 
-アップロードされた文書ファイルからテキストを抽出する処理を提供します。
+メインサーバーから独立して稼働する、ドキュメント・画像からのテキスト抽出専用APIサービスです。FastAPIをベースに構築されています。
 
-## 参考リンク
+## 本サービスを独立させた理由
 
-- [Docling](https://www.docling.ai)
-- [Docling GitHub](https://github.com/docling-project/docling)
+本リポジトリは、以下の目的でメインのアプリケーションから分離・独立したサブリポジトリとして設計されています。
+
+1. **重厚な依存関係の隔離**: 高度なPDF解析を行う `Docling` や画像解析のローカルAI等の重い依存ライブラリを切り離し、メインリポジトリの肥大化を防ぐため。
+2. **関心の分離**: ファイル形式（PDF, DOCX, XLSX, PPTX, 画像等）ごとに異なる複雑な抽出ロジック・クリーニング処理を一つのリポジトリに集約・隠蔽するため。
+3. **Apple Silicon (MPS) のフル活用**: Dockerコンテナを経由せず、ホストOS（Mac）上で直接サーバーを起動することで、Apple SiliconのGPUアクセラレーション (MPS) を用いた高速な推論・解析処理（DoclingのMLXエンジン等）を可能にするため。
+
+## 主な機能と対応フォーマット
+
+アップロードされたファイルからテキストをメモリ上で高速に抽出し、構造化されたテキストとして返却します。
+
+- **PDF (`.pdf`)**: Doclingを利用した高精度なテキスト・構造抽出（テキストレイヤーがあるもの）
+- **Word (`.docx`)**: 本文、表、ヘッダー、フッター、図形内テキスト（テキストボックス、DrawingML図形）
+- **Excel (`.xlsx`)**: 全シートのセルデータ（計算後の値）、図形・テキストボックス内のテキスト（CSVライクなカンマ区切りで出力）
+- **PowerPoint (`.pptx`)**: 全スライドのテキスト、グループ化図形内テキスト、表、スライドノート
+- **画像 (`.png`, `.jpg`, `.jpeg`)**: Ollama (VLM: 視覚言語モデル) を用いた画像からのテキスト認識（GLM-OCR等を使用）
+- **テキスト (`.txt`, `.md`)**: 文字コードを自動判定して読み込み
+
+## 前提条件
+
+- **Python**: 3.14 以上
+- **パッケージマネージャー**: [uv](https://github.com/astral-sh/uv)
+- **画像抽出機能を利用する場合**: [Ollama](https://ollama.com/) がホストマシン上で稼働していること
+    - 推奨モデル: `glm-ocr`
+
+## セットアップ手順
+
+1. **リポジトリのクローンとディレクトリ移動**
+
+```bash
+git clone <repository-url>
+cd Document-Extraction-Service
+
+```
+
+2. **依存関係のインストール**
+
+`uv` を使用して依存パッケージをインストールします。Mac環境の場合は自動的に最適化されたMLX関連パッケージがインストールされます。
+
+```bash
+uv sync
+```
+
+3. **環境変数の設定**
+
+`.env.example` をコピーして `.env` ファイルを作成し、ご自身の環境に合わせて設定してください。
+
+```bash
+cp .env.example .env
+```
+
+_主な設定項目:_
+
+- `SELF_PORT`: 本APIサーバーが起動するポート (デフォルト: 8001)
+- `ACCESS_ALLOW_URL`: リクエストを許可するメインサーバーのURL
+- `OLLAMA_URL`: OllamaのAPIエンドポイント (例: `http://localhost:11434`)
+
+4. **(オプション) 画像解析用モデルの準備**
+
+画像抽出を行う場合は、OllamaでモデルをPullしておきます。
+
+```bash
+ollama run glm-ocr
+```
+
+## 起動と操作
+
+開発・実行には `Makefile` に定義されたコマンドを利用します。
+
+**サーバーの起動:**
+
+```bash
+make run
+```
+
+※ 起動後、APIドキュメントは `http://localhost:<SELF_PORT>/docs` で確認できます。
+
+## API仕様
+
+### エンドポイント
+
+`POST /extract/text`
+
+アップロードされたドキュメントや画像からテキストを抽出します。
+
+**Request (multipart/form-data):**
+
+- `file`: 抽出対象のファイル (PDF, DOCX, XLSX, PPTX, 画像, TXT, MD)
+
+**Response (JSON):**
+
+```json
+{
+    "status": "success",
+    "filename": "document.pdf",
+    "file_type": "pdf",
+    "extracted_text": "抽出されたテキストの全文がここに入ります..."
+}
+```
+
+_※セキュリティ対策として、拡張子の偽装検知（マジックナンバー検証）や、OfficeファイルのZip Bomb（メモリ枯渇攻撃）対策が組み込まれています。_
 
 ## ディレクトリ構造
 
-`Project-Tree`による自動出力:
-
-```
+```text
 Document-Extraction-Service
 ├─ .python-version
-├─ .repomixignore
 ├─ Makefile
 ├─ README.md
-├─ data
-│  ├─ __検証用のサンプルデータ配置__
-│  ├─ sample_docx_data
-│  ├─ sample_img_data
-│  ├─ sample_patent_pdf_data
-│  ├─ sample_pdf_data
-│  ├─ sample_pptx_data
-│  └─ sample_xlsx_data
-├─ notebooks
-│  ├─ 01_テキスト抽出テスト.ipynb
-│  └─ __開発検証用ノートブック__
 ├─ pyproject.toml
-├─ repomix.config.json
 ├─ src
 │  ├─ api
-│  │  ├─ __テキスト抽出API__
-│  │  ├─ cleaners
-│  │  │  ├─ __テキスト整形処理__
-│  │  │  ├─ patent_cleaner.py
-│  │  │  └─ text_cleaner.py
-│  │  ├─ extract_router.py
-│  │  ├─ extractors
-│  │  │  ├─ __形式別テキスト抽出処理__
-│  │  │  ├─ docx_extractor.py
-│  │  │  ├─ image_extractor.py
-│  │  │  ├─ pdf_extractor.py
-│  │  │  ├─ pptx_extractor.py
-│  │  │  ├─ text_extractor.py
-│  │  │  └─ xlsx_extractor.py
-│  │  ├─ schemas
-│  │  │  ├─ __スキーマ__
-│  │  │  └─ extract_schema.py
-│  │  ├─ services
-│  │  │  ├─ __サービスロジック__
-│  │  │  └─ extract_service.py
-│  │  └─ utils
-│  │     └─ security.py
+│  │  ├─ cleaners/       # 抽出後のテキスト整形ロジック (特許固有の処理など)
+│  │  ├─ extractors/     # ファイル形式別の抽出ロジック (PDF, DOCX, XLSX, PPTX, Image)
+│  │  ├─ schemas/        # リクエスト/レスポンスの型定義
+│  │  ├─ services/       # 抽出処理の統合ロジック
+│  │  ├─ utils/          # セキュリティ検証等のユーティリティ
+│  │  └─ extract_router.py # APIエンドポイント定義
 │  ├─ core
-│  │  ├─ __環境変数等__
-│  │  ├─ config.py
-│  │  └─ model_state.py
-│  └─ main.py
-├─ uv.lock
-└─ プロジェクト全体のコード.xml
-
+│  │  ├─ config.py       # 環境変数・デバイス(MPS)判定
+│  │  └─ model_state.py  # Docling等の重いインスタンスのライフサイクル管理
+│  └─ main.py            # FastAPIアプリケーションのエントリーポイント
+└─ uv.lock
 ```
+
+## 参考リンク
+
+- [Docling](https://www.docling.ai) / [GitHub](https://github.com/docling-project/docling)
+- [Ollama](https://ollama.com/)
+- [Apple MLX](https://github.com/ml-explore/mlx)
 </file>
 
 </files>

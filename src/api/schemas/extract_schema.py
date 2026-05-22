@@ -5,20 +5,12 @@
 アップロードされたファイルからの抽出結果を定義します。
 """
 
-from dataclasses import dataclass
+from typing import Literal
 
-from fastapi import File, UploadFile
 from pydantic import BaseModel, Field
 
-# ==========================================
-# リクエストの型
-# ==========================================
-
-@dataclass
-class ExtractTextRequest:
-    """テキスト抽出APIのリクエストパラメータ"""
-
-    file: UploadFile = File(..., description="抽出対象のファイル (PDF, DOCX, XLSX)")
+# 定数
+type PDF_MODE = Literal["standard", "docling"]
 
 
 # ==========================================

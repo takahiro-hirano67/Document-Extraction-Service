@@ -6,13 +6,14 @@
 """
 
 from pathlib import Path
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 
 from src.core.config import settings
 
 # スキーマ
-from .schemas.extract_schema import ExtractTextRequest, ExtractTextResponse
+from .schemas.extract_schema import ExtractTextResponse
 
 # サービスロジック
 from .services import extract_service
@@ -44,7 +45,10 @@ ALLOWED_MIME_TYPES = {
     summary="ファイルからテキストを抽出するAPI",
 )
 async def extract_text(
-    request: ExtractTextRequest = Depends(),
+    file: Annotated[UploadFile, File(..., description="アップロードファイル")],
+    pdf_mode: Annotated[
+        Literal["standard", "docling"], Form(description="PDF抽出モード: standard(標準) または docling(高精度)")
+    ] = "standard",
 ) -> ExtractTextResponse:
     """## アップロードされたドキュメント・画像からテキストを抽出します。
 
@@ -64,7 +68,7 @@ async def extract_text(
     - PDF: スキャンされた画像形式のPDF（文字が画像になっているもの）からの抽出には、現時点では対応していません。
     - 画像: ローカルAIモデル(Ollama)を使用するため、処理に数秒〜十数秒程度かかる場合があります。
     """
-    file_object = request.file
+    file_object = file
     # --- 想定内の例外処理 (想定外はグローバル例外ハンドラに投げる) ---
     # 1. ファイル名の存在チェック
     if not file_object.filename:
@@ -98,7 +102,7 @@ async def extract_text(
     await validate_file_security(file_object, extension)
 
     # --- テキスト抽出処理実行 ---
-    text, is_patent = extract_service.extract_text_from_file(file_object, extension)
+    text, is_patent = extract_service.extract_text_from_file(file_object, extension, pdf_mode=pdf_mode)
 
     # --- レスポンス構築 ---
     response_json = ExtractTextResponse(
